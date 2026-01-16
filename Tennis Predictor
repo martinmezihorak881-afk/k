@@ -1,0 +1,193 @@
+# 🎾 Realistic Tennis Match Predictor (2021–2026)
+# Downloads dataset dynamically from tennis-data.co.uk
+# ============================================
+
+# ---------- INSTALL ----------
+import sys, subprocess
+def pip(pkg):
+    subprocess.check_call([sys.executable, "-m", "pip", "-q", "install", pkg])
+for p in ["pandas","numpy","xgboost","scikit-learn","openpyxl","requests","gradio"]:
+    pip(p)
+
+# ---------- IMPORTS ----------
+import io, time, warnings, requests
+import numpy as np
+import pandas as pd
+from collections import defaultdict
+from xgboost import XGBClassifier
+from sklearn.metrics import accuracy_score
+import gradio as gr
+
+warnings.filterwarnings("ignore")
+np.random.seed(42)
+
+BASE = "http://www.tennis-data.co.uk/"
+
+# ============================================
+# 1️⃣ DOWNLOAD DATA (2021–2026)
+# ============================================
+def download_year_files(years=(2021,2022,2023,2024,2025,2026)):
+    frames = []
+    for y in years:
+        for suffix in (f"{y}", f"{y}w"):
+            for ext in (".xlsx", ".xls"):
+                url = f"{BASE}{suffix}/{y}{ext}"
+                try:
+                    r = requests.get(url, timeout=20)
+                    if r.status_code == 200 and len(r.content) > 5000:
+                        try:
+                            df = pd.read_excel(io.BytesIO(r.content), engine="openpyxl")
+                        except Exception:
+                            df = pd.read_excel(io.BytesIO(r.content))
+                        df["SourceYear"] = y
+                        frames.append(df)
+                        print(f"✅ Loaded: {y}, {suffix}, {len(df)} rows")
+                        break
+                except Exception:
+                    pass
+                time.sleep(0.2)
+    if not frames:
+        raise RuntimeError("❌ No data downloaded. Check internet / availability.")
+    all_df = pd.concat(frames, ignore_index=True)
+    print(f"🔗 Combined total rows: {len(all_df)}")
+    return all_df
+
+raw = download_year_files()
+
+# ============================================
+# 2️⃣ NORMALIZE
+# ============================================
+def normalize(df):
+    df.columns = df.columns.str.strip()
+    df["Date"] = pd.to_datetime(df["Date"], errors="coerce", dayfirst=True)
+    df["Year"] = df["Date"].dt.year.fillna(df["SourceYear"])
+    base = pd.DataFrame({
+        "Date": df["Date"],
+        "Year": df["Year"],
+        "Surface": df["Surface"].str.title().str.strip(),
+        "Tournament": df["Tournament"],
+        "Round": df["Round"],
+        "Winner": df["Winner"],
+        "Loser": df["Loser"],
+        "WRank": df.get("WRank"),
+        "LRank": df.get("LRank"),
+        "WPts": df.get("WPts"),
+        "LPts": df.get("LPts"),
+        "AgeW": df.get("AgeW"),
+        "AgeL": df.get("AgeL")
+    })
+    win = pd.DataFrame({
+        "A": base["Winner"],
+        "B": base["Loser"],
+        "RankA": base["WRank"],
+        "RankB": base["LRank"],
+        "PtsA": base["WPts"],
+        "PtsB": base["LPts"],
+        "AgeA": base["AgeW"],
+        "AgeB": base["AgeL"],
+        "Surface": base["Surface"],
+        "Tournament": base["Tournament"],
+        "Round": base["Round"],
+        "Date": base["Date"],
+        "Year": base["Year"],
+        "y": 1
+    })
+    lose = pd.DataFrame({
+        "A": base["Loser"],
+        "B": base["Winner"],
+        "RankA": base["LRank"],
+        "RankB": base["WRank"],
+        "PtsA": base["LPts"],
+        "PtsB": base["WPts"],
+        "AgeA": base["AgeL"],
+        "AgeB": base["AgeW"],
+        "Surface": base["Surface"],
+        "Tournament": base["Tournament"],
+        "Round": base["Round"],
+        "Date": base["Date"],
+        "Year": base["Year"],
+        "y": 0
+    })
+    df2 = pd.concat([win, lose], ignore_index=True)
+    df2["RankDiff"] = np.log1p(df2["RankB"].fillna(9999)) - np.log1p(df2["RankA"].fillna(9999))
+    df2["PtsDiff"]  = np.log1p(df2["PtsA"].fillna(0)) - np.log1p(df2["PtsB"].fillna(0))
+    df2["AgeDiff"]  = df2["AgeB"].fillna(28) - df2["AgeA"].fillna(28)
+    return df2
+
+full = normalize(raw)
+
+# ============================================
+# 3️⃣ FORM & H2H
+# ============================================
+def recent_form(df, n=8):
+    form = defaultdict(list)
+    for _,r in df.sort_values("Date").iterrows():
+        form[r["A"]].append(r["y"])
+        form[r["B"]].append(1-r["y"])
+    return {p:np.mean(v[-n:]) for p,v in form.items()}
+
+def surface_h2h(df):
+    h2h = defaultdict(lambda: defaultdict(list))
+    for _,r in df.iterrows():
+        h2h[r["A"]][r["Surface"]].append(r["y"])
+        h2h[r["B"]][r["Surface"]].append(1-r["y"])
+    return {p:{s:np.mean(v) for s,v in surf.items()} for p,surf in h2h.items()}
+
+form  = recent_form(full[full["Year"]<=2025])
+surfH2H = surface_h2h(full[full["Year"]<=2025])
+
+# ============================================
+# 4️⃣ FEATURES
+# ============================================
+def build_features(df):
+    X = df.copy()
+    X["FormDiff"] = X["A"].map(form).fillna(0.5) - X["B"].map(form).fillna(0.5)
+    X["SurfH2HDiff"] = X.apply(lambda r: surfH2H.get(r["A"],{}).get(r["Surface"],0.5) - surfH2H.get(r["B"],{}).get(r["Surface"],0.5), axis=1)
+    X = pd.get_dummies(X, columns=["Surface","Tournament","Round"])
+    feats = ["RankDiff","PtsDiff","AgeDiff","FormDiff","SurfH2HDiff"] + \
+            [c for c in X.columns if c.startswith("Surface_") or c.startswith("Tournament_") or c.startswith("Round_")]
+    return X[feats].fillna(0), X["y"], feats
+
+X, y, feats = build_features(full)
+
+train_mask = full["Year"]<=2025
+test_mask  = full["Year"]==2026
+
+model = XGBClassifier(n_estimators=350,max_depth=5,learning_rate=0.04,subsample=0.9,colsample_bytree=0.85,eval_metric="logloss",random_state=42)
+model.fit(X[train_mask],y[train_mask])
+
+print("Train acc:",accuracy_score(y[train_mask],model.predict(X[train_mask])))
+if test_mask.sum()>0:
+    print("Test 2026 acc:",accuracy_score(y[test_mask],model.predict(X[test_mask])))
+
+# ============================================
+# 5️⃣ GRADIO UI
+# ============================================
+counts = pd.concat([full["A"], full["B"]]).value_counts()
+players = [f"{p} ({counts[p]})" for p in sorted(counts.index)]
+surfaces = sorted(full["Surface"].dropna().unique())
+tournaments = sorted(full["Tournament"].dropna().unique())
+rounds = sorted(full["Round"].dropna().unique())
+
+def predict(a,b,s,t,r):
+    a_name = a.split(" (")[0]
+    b_name = b.split(" (")[0]
+    if a_name==b_name: return "Vyber různé hráče"
+    row = model.predict_proba(pd.DataFrame([{**{"RankDiff":0,"PtsDiff":0,"AgeDiff":0,"FormDiff":form.get(a_name,0.5)-form.get(b_name,0.5),
+                             "SurfH2HDiff":surfH2H.get(a_name,{}).get(s,0.5)-surfH2H.get(b_name,{}).get(s,0.5)},
+                          **{f"Surface_{x}": (1 if x==s else 0) for x in surfaces},
+                          **{f"Tournament_{x}": (1 if x==t else 0) for x in tournaments},
+                          **{f"Round_{x}": (1 if x==r else 0) for x in rounds}}]).reindex(columns=feats,fill_value=0))[0]
+    return f"{a_name}: {row[1]*100:.1f}% – {b_name}: {(1-row[1])*100:.1f}%"
+
+with gr.Blocks() as app:
+    gr.Markdown("## 🎾 Tennis Predictor (2021–2026)")
+    A = gr.Dropdown(players,label="Hráč A")
+    B = gr.Dropdown(players,label="Hráč B")
+    S = gr.Dropdown(surfaces,label="Povrch")
+    T = gr.Dropdown(tournaments,label="Turnaj")
+    R = gr.Dropdown(rounds,label="Kolo")
+    out=gr.Markdown()
+    gr.Button("Predikovat").click(predict,[A,B,S,T,R],out)
+
+app.launch(share=True) 
